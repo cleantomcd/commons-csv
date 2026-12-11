@@ -2978,104 +2978,155 @@ public final class CSVFormat implements Serializable {
      * @throws IOException If an I/O error occurs.
      */
     private void printWithQuotes(final Object object, final CharSequence charSeq, final Appendable out, final boolean newRecord) throws IOException {
-        boolean quote = false;
-        int start = 0;
-        int pos = 0;
-        final int len = charSeq.length();
-        final char[] delim = getDelimiterCharArray();
-        final int delimLength = delim.length;
-        final char quoteChar = getQuoteCharacter().charValue(); // Explicit unboxing is intentional
-        // If escape char not specified, default to the quote char
-        // This avoids having to keep checking whether there is an escape character
-        // at the cost of checking against quote twice
-        final char escapeChar = isEscapeCharacterSet() ? getEscapeChar() : quoteChar;
         QuoteMode quoteModePolicy = getQuoteMode();
         if (quoteModePolicy == null) {
             quoteModePolicy = QuoteMode.MINIMAL;
         }
-        switch (quoteModePolicy) {
-        case ALL:
-        case ALL_NON_NULL:
-            quote = true;
-            break;
-        case NON_NUMERIC:
-            quote = !(object instanceof Number);
-            break;
-        case NONE:
+        if (quoteModePolicy == QuoteMode.NONE) {
             // Use the existing escaping code
             printWithEscapes(charSeq, out);
             return;
-        case MINIMAL:
-            if (len <= 0) {
-                // Always quote an empty token that is the first
-                // on the line, as it may be the only thing on the
-                // line. If it were not quoted in that case,
-                // an empty line has no tokens.
-                if (newRecord) {
-                    quote = true;
-                }
-            } else {
-                char c = charSeq.charAt(pos);
-                if (c <= Constants.COMMENT || Character.isWhitespace(c) || isCommentMarkerSet() && c == commentMarker.charValue()) {
-                    // Some other chars at the start of a value caused the parser to fail, so for now
-                    // encapsulate if we start in anything less than '#'. We are being conservative
-                    // by including the default comment char and any configured comment marker too,
-                    // which the parser would otherwise read back as a comment line. A leading Unicode
-                    // whitespace above ' ' is stripped by ignoreSurroundingSpaces on read, so quote it too.
-                    quote = true;
-                } else {
-                    while (pos < len) {
-                        c = charSeq.charAt(pos);
-                        if (c == Constants.LF || c == Constants.CR || c == quoteChar || c == escapeChar || isDelimiter(c, charSeq, pos, delim, delimLength)) {
-                            quote = true;
-                            break;
-                        }
-                        pos++;
-                    }
-
-                    if (!quote) {
-                        pos = len - 1;
-                        c = charSeq.charAt(pos);
-                        // Some other chars at the end caused the parser to fail, so for now
-                        // encapsulate if we end in anything less than ' '. A trailing Unicode whitespace
-                        // above ' ' is stripped by ignoreSurroundingSpaces on read, so quote it too.
-                        if (isTrimChar(c) || Character.isWhitespace(c) || endsWithDelimiterPrefix(charSeq, delim, delimLength)) {
-                            quote = true;
-                        }
-                    }
-                }
-            }
-            if (!quote) {
-                // No encapsulation needed - write out the original value
-                out.append(charSeq, start, len);
-                return;
-            }
-            break;
-        default:
-            throw new IllegalStateException("Unexpected Quote value: " + quoteModePolicy);
         }
-        if (!quote) {
+        if (!isQuoteRequired(object, charSeq, newRecord, quoteModePolicy)) {
             // No encapsulation needed - write out the original value
-            out.append(charSeq, start, len);
+            out.append(charSeq);
             return;
         }
         // We hit something that needed encapsulation
+        final char quoteChar = getQuoteCharacter().charValue(); // Explicit unboxing is intentional
+        // If escape char not specified, default to the quote char
+        final char escapeChar = isEscapeCharacterSet() ? getEscapeChar() : quoteChar;
         out.append(quoteChar);
-        // Pick up where we left off: pos should be positioned on the first character that caused
-        // the need for encapsulation.
-        while (pos < len) {
+        appendQuotedBody(charSeq, out, quoteChar, escapeChar);
+        out.append(quoteChar);
+    }
+
+    /**
+     * Tests whether the value must be encapsulated for the given quote mode.
+     *
+     * @param object The original value, used to distinguish numbers from other objects.
+     * @param charSeq The character sequence to print.
+     * @param newRecord Whether this is the first value in a record.
+     * @param quoteModePolicy The quote mode to apply.
+     * @return Whether the value must be quoted.
+     */
+    private boolean isQuoteRequired(final Object object, final CharSequence charSeq, final boolean newRecord,
+            final QuoteMode quoteModePolicy) {
+        switch (quoteModePolicy) {
+        case ALL:
+        case ALL_NON_NULL:
+            return true;
+        case NON_NUMERIC:
+            return !(object instanceof Number);
+        case MINIMAL:
+            return isMinimalQuoteRequired(charSeq, newRecord);
+        default:
+            throw new IllegalStateException("Unexpected Quote value: " + quoteModePolicy);
+        }
+    }
+
+    /**
+     * Tests whether a value needs quotes under {@link QuoteMode#MINIMAL}.
+     *
+     * @param charSeq The character sequence to print.
+     * @param newRecord Whether this is the first value in a record.
+     * @return Whether the value must be quoted.
+     */
+    private boolean isMinimalQuoteRequired(final CharSequence charSeq, final boolean newRecord) {
+        final int len = charSeq.length();
+        if (len <= 0) {
+            // Always quote an empty token that is the first on the line, as it may be the only thing on the
+            // line. If it were not quoted in that case, an empty line has no tokens.
+            return newRecord;
+        }
+        if (isQuoteRequiredForLeadingChar(charSeq)) {
+            return true;
+        }
+        final char quoteChar = getQuoteCharacter().charValue(); // Explicit unboxing is intentional
+        final char escapeChar = isEscapeCharacterSet() ? getEscapeChar() : quoteChar;
+        final char[] delim = getDelimiterCharArray();
+        final int delimLength = delim.length;
+        if (containsCharacterRequiringQuote(charSeq, quoteChar, escapeChar, delim, delimLength)) {
+            return true;
+        }
+        return isQuoteRequiredForTrailingChar(charSeq, delim, delimLength);
+    }
+
+    /**
+     * Tests whether a value starts with a character that must be preserved by quoting.
+     *
+     * @param charSeq The character sequence to print.
+     * @return Whether the leading character requires quotes.
+     */
+    private boolean isQuoteRequiredForLeadingChar(final CharSequence charSeq) {
+        final char c = charSeq.charAt(0);
+        // Encapsulate anything less than '#', whitespace, and the configured comment marker: the parser would
+        // otherwise read or strip them. This is conservative but preserves round-tripping.
+        return c <= Constants.COMMENT || Character.isWhitespace(c) || isCommentMarkerSet() && c == commentMarker.charValue();
+    }
+
+    /**
+     * Tests whether a value contains a character that must be escaped by quoting.
+     *
+     * @param charSeq The character sequence to print.
+     * @param quoteChar The quote character.
+     * @param escapeChar The escape character.
+     * @param delim The delimiter characters.
+     * @param delimLength The number of delimiter characters.
+     * @return Whether the value contains a character that requires quotes.
+     */
+    private boolean containsCharacterRequiringQuote(final CharSequence charSeq, final char quoteChar, final char escapeChar,
+            final char[] delim, final int delimLength) {
+        final int len = charSeq.length();
+        for (int pos = 0; pos < len; pos++) {
+            final char c = charSeq.charAt(pos);
+            if (c == Constants.LF || c == Constants.CR || c == quoteChar || c == escapeChar ||
+                    isDelimiter(c, charSeq, pos, delim, delimLength)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Tests whether a value ends with a character that must be preserved by quoting.
+     *
+     * @param charSeq The character sequence to print.
+     * @param delim The delimiter characters.
+     * @param delimLength The number of delimiter characters.
+     * @return Whether the trailing character requires quotes.
+     */
+    private boolean isQuoteRequiredForTrailingChar(final CharSequence charSeq, final char[] delim, final int delimLength) {
+        final char c = charSeq.charAt(charSeq.length() - 1);
+        // Encapsulate anything less than ' ', trailing whitespace, and a delimiter prefix: the parser would
+        // otherwise strip or misread them. This is conservative but preserves round-tripping.
+        return isTrimChar(c) || Character.isWhitespace(c) || endsWithDelimiterPrefix(charSeq, delim, delimLength);
+    }
+
+    /**
+     * Appends the quoted value, escaping every quote and escape character in the body.
+     *
+     * @param charSeq The character sequence to print.
+     * @param out The output.
+     * @param quoteChar The quote character.
+     * @param escapeChar The escape character.
+     * @throws IOException If an I/O error occurs.
+     */
+    private static void appendQuotedBody(final CharSequence charSeq, final Appendable out, final char quoteChar,
+            final char escapeChar) throws IOException {
+        final int len = charSeq.length();
+        int start = 0;
+        for (int pos = 0; pos < len; pos++) {
             final char c = charSeq.charAt(pos);
             if (c == quoteChar || c == escapeChar) {
-                // write out the chunk up until this point
+                // Write the chunk up until this char, then the escape, and restart with the matched char.
                 out.append(charSeq, start, pos);
-                out.append(escapeChar); // now output the escape
-                start = pos; // and restart with the matched char
+                out.append(escapeChar);
+                start = pos;
             }
-            pos++;
         }
         // Write the last segment
-        out.append(charSeq, start, pos);
-        out.append(quoteChar);
+        out.append(charSeq, start, len);
     }
 
     /**
