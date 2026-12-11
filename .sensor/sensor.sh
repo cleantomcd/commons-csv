@@ -182,20 +182,61 @@ if ! "$MVN_BIN" "${MVN_EXTRA[@]}" -B -f "$REPO_ROOT/.sensor/pmd-pom.xml" pmd:pmd
   exit 1
 fi
 
-python3 - "$REPO_ROOT/target/sensor-pmd/pmd.xml" "$TARGET_CLASS" "$TARGET_SIGNATURE" "$MAX_COMPLEXITY" <<'PY'
-import re, sys, xml.etree.ElementTree as ET
+python3 - "$REPO_ROOT" "$REPO_ROOT/target/sensor-pmd/pmd.xml" "$TARGET_CLASS" "$TARGET_SIGNATURE" "$MAX_COMPLEXITY" <<'PY'
+import re, subprocess, sys, xml.etree.ElementTree as ET
 from pathlib import Path
 
-xml_path, baseline_path, target_cls, target_sig, max_cc_str = sys.argv[1:]
+repo_root_str, xml_path, target_cls, target_sig, max_cc_str = sys.argv[1:]
+repo_root = Path(repo_root_str).resolve()
 max_cc = int(max_cc_str)
 
-baseline = {}
-for raw in Path(baseline_path).read_text().splitlines():
-    line = raw.strip()
-    if not line or line.startswith("#"):
-        continue
-    key, val = line.rsplit("=", 1)
-    baseline[key.strip()] = int(val.strip())
+# Coleta linhas adicionadas/modificadas em src/main/java no diff contra HEAD
+changed_lines_by_file = {}
+diff = subprocess.check_output(
+    ["git", "diff", "-U0", "HEAD", "--", "src/main/java"],
+    cwd=repo_root,
+    text=True,
+    errors="replace",
+)
+current_file = None
+for raw in diff.splitlines():
+    if raw.startswith("+++ b/"):
+        current_file = str((repo_root / raw[6:]).resolve())
+        changed_lines_by_file.setdefault(current_file, set())
+    elif raw.startswith("@@ ") and current_file:
+        m = re.search(r"\+(\d+)(?:,(\d+))?", raw)
+        if m:
+            start = int(m.group(1))
+            count = int(m.group(2)) if m.group(2) is not None else 1
+            if count == 0:
+                changed_lines_by_file[current_file].add(start)
+            else:
+                changed_lines_by_file[current_file].update(range(start, start + count))
+
+untracked_files = {
+    str((repo_root / rel).resolve())
+    for rel in subprocess.check_output(
+        ["git", "ls-files", "--others", "--exclude-standard", "--", "src/main/java"],
+        cwd=repo_root,
+        text=True,
+    ).splitlines()
+    if rel
+}
+
+def method_end_line(file_path: Path, start_line: int) -> int:
+    lines = file_path.read_text(errors="replace").splitlines()
+    depth = 0
+    opened = False
+    for idx in range(max(0, start_line - 1), len(lines)):
+        for ch in lines[idx]:
+            if ch == "{":
+                depth += 1
+                opened = True
+            elif ch == "}":
+                depth -= 1
+        if opened and depth <= 0:
+            return idx + 1
+    return start_line
 
 ns = {"p": "http://pmd.sourceforge.net/report/2.0.0"}
 root = ET.parse(xml_path).getroot()
@@ -205,10 +246,15 @@ errors = []
 
 for fnode in root.findall("p:file", ns):
     fname = fnode.attrib.get("name", "")
+    fpath = Path(fname).resolve()
+    fstr = str(fpath)
+    touched = changed_lines_by_file.get(fstr, set())
+    is_new_file = fstr in untracked_files
+
     for v in fnode.findall("p:violation", ns):
         cls = v.attrib.get("class", "")
         method = v.attrib.get("method", "")
-        beginline = v.attrib.get("beginline", "?")
+        beginline = int(v.attrib.get("beginline", "0"))
         msg = (v.text or "").strip()
 
         m = sig_re.search(msg)
@@ -221,17 +267,20 @@ for fnode in root.findall("p:file", ns):
                 f"  - Alvo fora do critério: {fname}:{beginline} ({key})\n"
                 f"    Encontrado: Complexidade Cognitiva = {score} | Esperado: <= {max_cc}"
             )
-        elif key in baseline:
-            if score > baseline[key]:
-                errors.append(
-                    f"  - Regressão em método do baseline: {fname}:{beginline} ({key})\n"
-                    f"    Encontrado: Complexidade Cognitiva = {score} | Esperado: <= {baseline[key]} (baseline)"
-                )
-        else:
+            continue
+
+        if is_new_file:
             errors.append(
-                f"  - Novo alerta de Complexidade Cognitiva: {fname}:{beginline} ({key})\n"
+                f"  - Novo alerta de Complexidade Cognitiva em arquivo criado: {fname}:{beginline} ({key})\n"
                 f"    Encontrado: Complexidade Cognitiva = {score} | Esperado: <= {max_cc}"
             )
+        elif touched:
+            endline = method_end_line(fpath, beginline)
+            if any(beginline <= ln <= endline for ln in touched):
+                errors.append(
+                    f"  - Método criado/alterado fora do critério: {fname}:{beginline} ({key})\n"
+                    f"    Encontrado: Complexidade Cognitiva = {score} | Esperado: <= {max_cc}"
+                )
 
 if errors:
     print("========================================================================", file=sys.stderr)
