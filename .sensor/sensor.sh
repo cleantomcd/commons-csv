@@ -182,7 +182,7 @@ if ! "$MVN_BIN" "${MVN_EXTRA[@]}" -B -f "$REPO_ROOT/.sensor/pmd-pom.xml" pmd:pmd
   exit 1
 fi
 
-python3 - "$REPO_ROOT/target/sensor-pmd/pmd.xml" "$REPO_ROOT/.sensor/baseline-complexity.txt" "$TARGET_CLASS" "$TARGET_SIGNATURE" "$MAX_COMPLEXITY" <<'PY'
+python3 - "$REPO_ROOT/target/sensor-pmd/pmd.xml" "$TARGET_CLASS" "$TARGET_SIGNATURE" "$MAX_COMPLEXITY" <<'PY'
 import re, sys, xml.etree.ElementTree as ET
 from pathlib import Path
 
